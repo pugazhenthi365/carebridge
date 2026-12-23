@@ -1,0 +1,530 @@
+// CareBridge database schema — Phase 1 (identity, tenancy core, sessions)
+// Phase 2 (invitations, teams, customers), Phase 3 (tickets, messages,
+// ticket history, attachments) and Phase 4 (SLA, business hours, holidays,
+// notifications, background jobs, audit logs).
+// Later phases add tickets, SLAs, notifications, jobs and audit logs through
+// additional migrations; nothing here is speculative.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Organization-scoped role. One role per (user, organization) membership.
+enum Role {
+  ADMIN
+  MANAGER
+  TEAM_LEAD
+  AGENT
+  CUSTOMER
+}
+
+enum MembershipStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum AuthTokenType {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  PENDING
+  ON_HOLD
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+/// PUBLIC_REPLY is visible to the customer; INTERNAL_NOTE never is.
+enum TicketMessageType {
+  PUBLIC_REPLY
+  INTERNAL_NOTE
+}
+
+enum MessageAuthorType {
+  STAFF
+  CUSTOMER
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  DEAD
+}
+
+enum NotificationType {
+  TICKET_CREATED
+  TICKET_ASSIGNED
+  CUSTOMER_REPLIED
+  INTERNAL_NOTE_ADDED
+  SLA_BREACHED
+}
+
+enum TicketEventType {
+  CREATED
+  STATUS_CHANGED
+  PRIORITY_CHANGED
+  ASSIGNEE_CHANGED
+  TEAM_CHANGED
+  SUBJECT_CHANGED
+}
+
+/// A global identity. Users are NOT owned by an organization; access to
+/// tenant data always goes through a Membership row.
+model User {
+  id              String    @id @default(uuid()) @db.Uuid
+  /// Always stored lower-cased and trimmed (normalised by the shared Zod schema).
+  email           String    @unique @db.VarChar(254)
+  name            String    @db.VarChar(100)
+  passwordHash    String    @map("password_hash")
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships     Membership[]
+  sessions        Session[]
+  authTokens      AuthToken[]
+  sentInvitations Invitation[] @relation("InvitedBy")
+  customerRecords Customer[]
+  createdTickets  Ticket[]           @relation("TicketCreatedBy")
+  ticketMessages  TicketMessage[]
+  ticketEvents    TicketEvent[]
+  attachments     TicketAttachment[]
+  notifications   Notification[]
+  auditLogs       AuditLog[]
+
+  @@map("users")
+}
+
+/// A tenant. Every tenant-owned table (added in later phases) carries an
+/// organization_id foreign key and every query filters on it.
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(120)
+  /// URL-safe unique identifier used in the customer portal URL.
+  slug      String   @unique @db.VarChar(60)
+  /// IANA timezone, e.g. "Asia/Kolkata". Used by the SLA engine (Phase 4).
+  timezone  String   @default("UTC") @db.VarChar(64)
+  /// When true, any signed-in user can join as a CUSTOMER through the portal.
+  customerSignupEnabled Boolean  @default(true) @map("customer_signup_enabled")
+  /// Last ticket number issued; incremented atomically to number tickets 1, 2, 3... per organization.
+  ticketSequence Int @default(0) @map("ticket_sequence")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships Membership[]
+  invitations Invitation[]
+  teams       Team[]
+  teamMembers TeamMember[]
+  customers   Customer[]
+  tickets     Ticket[]
+  messages    TicketMessage[]
+  events      TicketEvent[]
+  attachments TicketAttachment[]
+  slaPolicies   SlaPolicy[]
+  businessHours BusinessHours[]
+  holidays      Holiday[]
+  notifications Notification[]
+  auditLogs     AuditLog[]
+
+  @@map("organizations")
+}
+
+/// Join table that gives a user a role inside one organization.
+model Membership {
+  id             String           @id @default(uuid()) @db.Uuid
+  userId         String           @map("user_id") @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  role           Role
+  status         MembershipStatus @default(ACTIVE)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  teamMembers  TeamMember[]
+  assignedTickets Ticket[]
+
+  @@unique([userId, organizationId])
+  /// Target of the composite foreign key from team_members (tenant consistency).
+  @@unique([organizationId, id])
+  @@index([organizationId, role])
+  @@map("memberships")
+}
+
+/// Server-side session. The browser only holds a random token in an HTTP-only
+/// cookie; the database stores the SHA-256 hash of that token, so a database
+/// leak does not leak usable session cookies.
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  tokenHash  String   @unique @map("token_hash") @db.Char(64)
+  userId     String   @map("user_id") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastSeenAt DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(3)
+  /// Idle expiry; pushed forward on activity but never past absoluteExpiresAt.
+  expiresAt         DateTime @map("expires_at") @db.Timestamptz(3)
+  absoluteExpiresAt DateTime @map("absolute_expires_at") @db.Timestamptz(3)
+  ipAddress  String?  @map("ip_address") @db.VarChar(45)
+  userAgent  String?  @map("user_agent") @db.VarChar(512)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+/// Single-use tokens for email verification and password reset.
+/// Only the SHA-256 hash is stored; the raw token exists only in the email link.
+model AuthToken {
+  id        String        @id @default(uuid()) @db.Uuid
+  userId    String        @map("user_id") @db.Uuid
+  type      AuthTokenType
+  tokenHash String        @unique @map("token_hash") @db.Char(64)
+  expiresAt DateTime      @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime?     @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@map("auth_tokens")
+}
+
+/// A pending, accepted or revoked invitation for someone to join as staff.
+model Invitation {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  email          String    @db.VarChar(254)
+  role           Role
+  tokenHash      String    @unique @map("token_hash") @db.Char(64)
+  invitedById    String?   @map("invited_by_id") @db.Uuid
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz(3)
+  acceptedAt     DateTime? @map("accepted_at") @db.Timestamptz(3)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User?        @relation("InvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, email])
+  @@map("invitations")
+}
+
+/// A group of staff inside one organization (e.g. "Billing", "Tier 2").
+model Team {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  name           String   @db.VarChar(80)
+  description    String?  @db.VarChar(500)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members      TeamMember[]
+  tickets      Ticket[]
+
+  @@unique([organizationId, name])
+  /// Target of the composite foreign key from team_members (tenant consistency).
+  @@unique([organizationId, id])
+  @@map("teams")
+}
+
+/// Staff membership <-> team. organization_id is part of BOTH composite foreign
+/// keys, so the database itself refuses to put a member of organization A into
+/// a team of organization B.
+model TeamMember {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  teamId         String   @map("team_id") @db.Uuid
+  membershipId   String   @map("membership_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  team         Team         @relation(fields: [organizationId, teamId], references: [organizationId, id], onDelete: Cascade)
+  membership   Membership   @relation(fields: [organizationId, membershipId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([teamId, membershipId])
+  @@index([organizationId, membershipId])
+  @@map("team_members")
+}
+
+/// An organization's customer (contact record). Optionally linked to a user
+/// account when the customer uses the portal.
+model Customer {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  name           String   @db.VarChar(100)
+  email          String   @db.VarChar(254)
+  phone          String?  @db.VarChar(40)
+  company        String?  @db.VarChar(120)
+  notes          String?  @db.VarChar(2000)
+  userId         String?  @map("user_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  tickets      Ticket[]
+
+  @@unique([organizationId, email])
+  @@unique([organizationId, userId])
+  /// Target of the composite foreign key from tickets (tenant consistency).
+  @@unique([organizationId, id])
+  @@index([organizationId, name])
+  @@map("customers")
+}
+
+/// A support request from a customer. organization_id is part of every
+/// composite foreign key, so a ticket can only reference a customer, assignee
+/// and team of its own organization.
+model Ticket {
+  id                   String         @id @default(uuid()) @db.Uuid
+  organizationId       String         @map("organization_id") @db.Uuid
+  /// Human-friendly number, unique per organization (#1, #2, ...).
+  number               Int
+  subject              String         @db.VarChar(200)
+  status               TicketStatus   @default(OPEN)
+  priority             TicketPriority @default(MEDIUM)
+  customerId           String         @map("customer_id") @db.Uuid
+  createdById          String?        @map("created_by_id") @db.Uuid
+  assigneeMembershipId String?        @map("assignee_membership_id") @db.Uuid
+  teamId               String?        @map("team_id") @db.Uuid
+  lastActivityAt       DateTime       @default(now()) @map("last_activity_at") @db.Timestamptz(3)
+  resolvedAt           DateTime?      @map("resolved_at") @db.Timestamptz(3)
+  closedAt             DateTime?      @map("closed_at") @db.Timestamptz(3)
+  createdAt            DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  /// SLA (Phase 4). Due dates are business-time deadlines in the organization's time zone.
+  firstResponseDueAt    DateTime? @map("first_response_due_at") @db.Timestamptz(3)
+  firstRespondedAt      DateTime? @map("first_responded_at") @db.Timestamptz(3)
+  resolutionDueAt       DateTime? @map("resolution_due_at") @db.Timestamptz(3)
+  /// Set while the ticket waits on the customer (PENDING / ON_HOLD): the resolution clock is paused.
+  slaPausedAt           DateTime? @map("sla_paused_at") @db.Timestamptz(3)
+  /// Business minutes spent paused so far; added to the resolution target.
+  slaPausedMinutes      Int       @default(0) @map("sla_paused_minutes")
+  firstResponseBreached Boolean   @default(false) @map("first_response_breached")
+  resolutionBreached    Boolean   @default(false) @map("resolution_breached")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  /// Restrict: a customer with tickets cannot be deleted (history must survive).
+  customer     Customer     @relation(fields: [organizationId, customerId], references: [organizationId, id], onDelete: Restrict)
+  createdBy    User?        @relation("TicketCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  /// NoAction: the services unassign tickets before removing a member or deleting a team.
+  assignee     Membership?  @relation(fields: [organizationId, assigneeMembershipId], references: [organizationId, id], onDelete: NoAction)
+  team         Team?        @relation(fields: [organizationId, teamId], references: [organizationId, id], onDelete: NoAction)
+  messages     TicketMessage[]
+  events       TicketEvent[]
+  attachments  TicketAttachment[]
+  notifications Notification[]
+
+  @@unique([organizationId, number])
+  @@unique([organizationId, id])
+  @@index([organizationId, status])
+  @@index([organizationId, assigneeMembershipId])
+  @@index([organizationId, customerId])
+  @@index([organizationId, lastActivityAt])
+  @@index([status, firstResponseDueAt])
+  @@index([status, resolutionDueAt])
+  @@map("tickets")
+}
+
+/// One entry in a ticket conversation: a public reply or a private internal note.
+model TicketMessage {
+  id             String            @id @default(uuid()) @db.Uuid
+  organizationId String            @map("organization_id") @db.Uuid
+  ticketId       String            @map("ticket_id") @db.Uuid
+  type           TicketMessageType
+  authorType     MessageAuthorType @map("author_type")
+  authorId       String?           @map("author_id") @db.Uuid
+  body           String            @db.VarChar(20000)
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket             @relation(fields: [organizationId, ticketId], references: [organizationId, id], onDelete: Cascade)
+  author       User?              @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  attachments  TicketAttachment[]
+
+  @@unique([organizationId, id])
+  @@index([ticketId, createdAt])
+  @@map("ticket_messages")
+}
+
+/// Field-change history of a ticket (staff timeline).
+model TicketEvent {
+  id             String          @id @default(uuid()) @db.Uuid
+  organizationId String          @map("organization_id") @db.Uuid
+  ticketId       String          @map("ticket_id") @db.Uuid
+  type           TicketEventType
+  fromValue      String?         @map("from_value") @db.VarChar(200)
+  toValue        String?         @map("to_value") @db.VarChar(200)
+  actorId        String?         @map("actor_id") @db.Uuid
+  createdAt      DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket       @relation(fields: [organizationId, ticketId], references: [organizationId, id], onDelete: Cascade)
+  actor        User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_events")
+}
+
+/// File metadata. The bytes live in the storage backend under storage_key.
+/// An attachment belongs to one message, so it inherits that message's
+/// visibility: files on internal notes are never shown to customers.
+model TicketAttachment {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  ticketId       String   @map("ticket_id") @db.Uuid
+  messageId      String   @map("message_id") @db.Uuid
+  fileName       String   @map("file_name") @db.VarChar(200)
+  contentType    String   @map("content_type") @db.VarChar(100)
+  sizeBytes      Int      @map("size_bytes")
+  sha256         String   @db.Char(64)
+  storageKey     String   @unique @map("storage_key") @db.VarChar(200)
+  uploadedById   String?  @map("uploaded_by_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ticket       Ticket        @relation(fields: [organizationId, ticketId], references: [organizationId, id], onDelete: Cascade)
+  message      TicketMessage @relation(fields: [organizationId, messageId], references: [organizationId, id], onDelete: Cascade)
+  uploadedBy   User?         @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([messageId])
+  @@index([ticketId])
+  @@map("ticket_attachments")
+}
+
+/// Default storage backend for attachment bytes (no extra infrastructure).
+/// Kept separate from ticket_attachments so metadata queries never load file data.
+model AttachmentBlob {
+  key       String   @id @db.VarChar(200)
+  data      Bytes
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("attachment_blobs")
+}
+
+/// SLA targets per priority, in BUSINESS minutes. Missing rows fall back to defaults.
+model SlaPolicy {
+  id                   String         @id @default(uuid()) @db.Uuid
+  organizationId       String         @map("organization_id") @db.Uuid
+  priority             TicketPriority
+  firstResponseMinutes Int            @map("first_response_minutes")
+  resolutionMinutes    Int            @map("resolution_minutes")
+  updatedAt            DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, priority])
+  @@map("sla_policies")
+}
+
+/// Weekly working hours in the organization's time zone. One row per open day
+/// (0 = Sunday ... 6 = Saturday); a missing day is closed. No rows at all = defaults.
+model BusinessHours {
+  id             String @id @default(uuid()) @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  dayOfWeek      Int    @map("day_of_week")
+  /// Minutes after local midnight, e.g. 540 = 09:00.
+  startMinute    Int    @map("start_minute")
+  endMinute      Int    @map("end_minute")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, dayOfWeek])
+  @@map("business_hours")
+}
+
+/// Whole-day closures (local calendar dates) excluded from SLA business time.
+model Holiday {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  date           DateTime @db.Date
+  name           String   @db.VarChar(100)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, date])
+  @@map("holidays")
+}
+
+/// Staff in-app notifications. Customers never receive these.
+model Notification {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  userId         String           @map("user_id") @db.Uuid
+  type           NotificationType
+  ticketId       String?          @map("ticket_id") @db.Uuid
+  title          String           @db.VarChar(200)
+  body           String?          @db.VarChar(500)
+  readAt         DateTime?        @map("read_at") @db.Timestamptz(3)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ticket       Ticket?      @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([userId, organizationId, readAt])
+  @@map("notifications")
+}
+
+/// PostgreSQL-backed job queue, claimed with SELECT ... FOR UPDATE SKIP LOCKED.
+model Job {
+  id             String    @id @default(uuid()) @db.Uuid
+  /// Insertion order. Jobs created in the same transaction share a timestamp, so
+  /// this breaks ties: a reply email is always sent before the "resolved" email.
+  seq            BigInt    @default(autoincrement())
+  type           String    @db.VarChar(60)
+  payload        Json
+  status         JobStatus @default(PENDING)
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(5) @map("max_attempts")
+  runAt          DateTime  @default(now()) @map("run_at") @db.Timestamptz(3)
+  lockedAt       DateTime? @map("locked_at") @db.Timestamptz(3)
+  lockedBy       String?   @map("locked_by") @db.VarChar(100)
+  lastError      String?   @map("last_error") @db.VarChar(2000)
+  organizationId String?   @map("organization_id") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  completedAt    DateTime? @map("completed_at") @db.Timestamptz(3)
+
+  @@index([status, runAt])
+  @@map("jobs")
+}
+
+/// Append-only record of administrative actions. No update or delete endpoints exist.
+model AuditLog {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  actorId        String?  @map("actor_id") @db.Uuid
+  action         String   @db.VarChar(60)
+  targetType     String   @map("target_type") @db.VarChar(40)
+  targetId       String?  @map("target_id") @db.VarChar(64)
+  metadata       Json?
+  ipAddress      String?  @map("ip_address") @db.VarChar(45)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([organizationId, action])
+  @@map("audit_logs")
+}

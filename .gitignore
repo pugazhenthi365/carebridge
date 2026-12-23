@@ -1,0 +1,19 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+coverage/
+playwright-report/
+test-results/
+apps/api/src/generated/
+*.log
+# Test fixture uploaded by the E2E attachment test (must be committed)
+!apps/web/e2e/fixtures/*.log
+e2e/.outbox/
+playwright-report/
+test-results/
+
+# Personal technical documentation (kept locally, not published)
+docs/*.docx
+docs/source/

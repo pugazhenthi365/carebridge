@@ -1,0 +1,72 @@
+# Render Blueprint for the CareBridge API (and optional worker).
+# Render dashboard -> New -> Blueprint -> select this repository.
+# Values marked `sync: false` are entered in the dashboard (never committed).
+services:
+  - type: web
+    name: carebridge-api
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --include=dev && npm run build -w @carebridge/api
+    # Migrations run on start because pre-deploy commands are not available on the free plan.
+    startCommand: npm run db:deploy -w @carebridge/api && npm start -w @carebridge/api
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL # Neon pooled connection string
+        sync: false
+      - key: DIRECT_DATABASE_URL # Neon direct (non-pooled) connection string, used by migrations
+        sync: false
+      - key: WEB_APP_URL # e.g. https://carebridge.vercel.app
+        sync: false
+      - key: TRUST_PROXY # browser -> Vercel rewrite -> Render proxy -> API
+        value: "2"
+      - key: SESSION_COOKIE_SAMESITE
+        value: lax
+      # The free plan has no background workers: run the job loop inside the API.
+      # Set to "false" if you enable the worker service below.
+      - key: RUN_WORKER_IN_PROCESS
+        value: "true"
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: EMAIL_FROM
+        value: CareBridge <no-reply@example.com>
+      - key: LOG_LEVEL
+        value: info
+
+  # Optional (paid plan): dedicated background worker. Remove the comment markers,
+  # then set RUN_WORKER_IN_PROCESS=false on the API.
+  # - type: worker
+  #   name: carebridge-worker
+  #   runtime: node
+  #   plan: starter
+  #   region: singapore
+  #   buildCommand: npm ci --include=dev && npm run build -w @carebridge/worker
+  #   startCommand: npm start -w @carebridge/worker
+  #   envVars:
+  #     - key: NODE_VERSION
+  #       value: "22"
+  #     - key: NODE_ENV
+  #       value: production
+  #     - key: DATABASE_URL
+  #       sync: false
+  #     - key: WEB_APP_URL
+  #       sync: false
+  #     - key: SMTP_HOST
+  #       sync: false
+  #     - key: SMTP_USER
+  #       sync: false
+  #     - key: SMTP_PASS
+  #       sync: false
+  #     - key: EMAIL_FROM
+  #       value: CareBridge <no-reply@example.com>

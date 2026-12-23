@@ -1,0 +1,24 @@
+{
+  "name": "carebridge",
+  "private": true,
+  "version": "0.1.0",
+  "description": "CareBridge - multi-tenant customer support and operations management SaaS",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev:api": "npm run dev -w @carebridge/api",
+    "dev:web": "npm run dev -w @carebridge/web",
+    "dev:worker": "npm run dev -w @carebridge/worker",
+    "db:migrate": "npm run db:migrate -w @carebridge/api",
+    "db:generate": "npm run db:generate -w @carebridge/api",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present"
+  }
+}
